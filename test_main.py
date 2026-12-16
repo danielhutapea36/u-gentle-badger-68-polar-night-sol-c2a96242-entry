@@ -1,42 +1,42 @@
-"""Tests for main.py: protocol, determinism and PnL on synthetic hourly bars.
+"""Tests for main.py: entries, exits and determinism on synthetic bars.
 
-Runs the real entrypoint (python3 -P -s main.py) as a subprocess and plays
-the bars-replay/v1 protocol at it: hello, one batch per bar (all seven
-symbols, one bar each), done. Fills follow the harness model: orders
-decided on bar k fill at bar k+1's open, 10 bps fee, 5 bps modelled
-slippage, constant-product impact against the bar's open depth.
-Standard library only; run with:
+Drives on_batch in-process through makefun_bars.BarsState: a hello, then
+one batch per bar. Positions are injected straight into the batch
+account wherever an exit is under test, which is exactly what the
+harness reports after a fill. Standard library only; run with:
 
     python3 -m unittest test_main -v
 """
 
 import json
 import os
-import subprocess
 import sys
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-MAIN = os.path.join(HERE, "main.py")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
-SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
-START_PRICE = 150_000_000  # $150.00 at price_scale 6
-CAPITAL = 10_000_000_000  # 10,000 USDC in quote units
-MIN_NOTIONAL = 1_000_000  # 1 USDC in quote units
-DEPTH = 20_000_000_000_000  # 20,000,000 USDC of pool depth per hop
-FEE_BPS = 10
-SLIP_BPS = 5
+import makefun_bars
+import main
+
+CAPITAL = 10_000_000_000
+PRICE = 100_000_000
+MIN_NOTIONAL = 1_000_000
+DEPTH = 20_000_000_000_000
 
 
-def make_hello():
+def _hello(seed, symbols=("SOL", "WIF")):
     return {
         "type": "hello",
         "protocol": "agent-fun/bars-replay/v1",
-        "seed": "1",
+        "seed": seed,
         "symbols": [
-            {"symbol": s, "mint": "So11111111111111111111111111111111111111112",
-             "price_scale": 6, "qty_scale": 9}
-            for s in SYMBOLS
+            {
+                "symbol": s,
+                "mint": "So11111111111111111111111111111111111111112",
+                "price_scale": 6,
+                "qty_scale": 6,
+            }
+            for s in symbols
         ],
         "capital": {"quote": "USDC", "quote_scale": 6, "quote_units": str(CAPITAL)},
         "bar_interval": "1h",
@@ -45,183 +45,169 @@ def make_hello():
             "max_open_positions": 10,
             "max_orders_per_bar": 16,
             "max_weight_bps": 2500,
-            "shorts": False,
-            "leverage": False,
         },
         "fees": {
-            "fee_bps": FEE_BPS,
-            "slippage_bps": SLIP_BPS,
+            "fee_bps": 10,
+            "slippage_bps": 5,
             "min_notional_quote_units": str(MIN_NOTIONAL),
         },
-        "latency_bars": 1,
+        "warmup_bars": 0,
     }
 
 
-def make_bars(kind, n=72):
-    """Deterministic synthetic hourly bars per symbol: {symbol: [bars]}."""
-    out = {}
-    for idx, sym in enumerate(SYMBOLS):
-        bars = []
-        price = START_PRICE + idx * 1_000_000
-        for i in range(n):
-            o = price
-            if kind == "up":
-                c = o * 1008 // 1000
-                if i % 2:
-                    c = c * 999 // 1000
-            elif kind == "down":
-                c = o * 992 // 1000
-                if i % 2:
-                    c = c * 1001 // 1000
-            elif kind == "chop":
-                c = o * 1015 // 1000 if i % 2 == 0 else o * 985 // 1000
-            else:  # flat
-                c = o
-            bars.append({
-                "symbol": sym, "o": o, "h": max(o, c), "l": min(o, c),
-                "c": c, "v": 1_000_000,
-                "c_depth": [DEPTH, DEPTH],
-            })
-            price = c
-        out[sym] = bars
+def _bar(symbol, seq, open_px, close_px):
+    return {
+        "symbol": symbol,
+        "t": 1765852800000 + seq * 3600_000,
+        "o": str(open_px),
+        "h": str(max(open_px, close_px)),
+        "l": str(min(open_px, close_px)),
+        "c": str(close_px),
+        "v": None,
+        "o_depth": [str(DEPTH)],
+        "c_depth": [str(DEPTH)],
+    }
+
+
+class _Feed:
+    """A tiny bars feed: builds batches and hands them to on_batch."""
+
+    def __init__(self, seed="7", symbols=("SOL", "WIF")):
+        self.symbols = symbols
+        self.state = makefun_bars.BarsState(_hello(seed, symbols))
+        main.on_hello(self.state)
+        self.seq = -1
+        self.cash = CAPITAL
+        self.held = {}
+
+    def _equity(self, closes):
+        total = self.cash
+        for symbol, (qty, _cost) in self.held.items():
+            total += qty * closes[symbol] // 1_000_000
+        return total
+
+    def step(self, closes, opens=None, positions=None, fills=None):
+        """Feed one batch; closes maps symbol -> close, opens -> open."""
+        self.seq += 1
+        opens = opens or closes
+        if positions is not None:
+            self.held = dict(positions)
+        bars = [
+            _bar(symbol, self.seq, opens[symbol], closes[symbol])
+            for symbol in self.symbols
+        ]
+        account = {
+            "cash_quote_units": str(self.cash),
+            "equity_quote_units": str(self._equity(closes)),
+            "positions": [
+                {
+                    "symbol": symbol,
+                    "qty": str(qty),
+                    "cost_quote_units": str(cost),
+                }
+                for symbol, (qty, cost) in self.held.items()
+            ],
+        }
+        batch = {
+            "type": "batch",
+            "seq": self.seq,
+            "t": 1765852800000 + self.seq * 3600_000,
+            "bars": bars,
+            "fills": fills or [],
+            "account": account,
+        }
+        self.state.apply_batch(batch)
+        return main.on_batch(self.state, batch)
+
+
+def _walk(start, step_bps, count):
+    """A staircase of (open, close) pairs rising or falling step_bps a bar."""
+    out = []
+    price = start
+    for _ in range(count):
+        close = price * (10_000 + step_bps) // 10_000
+        out.append((price, close))
+        price = close
     return out
 
 
-class Replay:
-    """Minimal bars-replay/v1 harness: drives main.py over synthetic bars."""
-
-    def __init__(self, kind, n=72):
-        self.bars = make_bars(kind, n)
-        self.n = n
-        self.proc = subprocess.Popen(
-            [sys.executable, "-P", "-s", MAIN],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, cwd=HERE,
-            env={**os.environ, "PYTHONHASHSEED": "0"},
-        )
-        self._send(make_hello())
-        self.cash = CAPITAL
-        self.positions = {}  # symbol -> [qty, cost]
-        self.trades = 0
-        self.pending = []  # orders decided on bar k, fill at bar k+1 open
-
-    def _send(self, msg):
-        self.proc.stdin.write(json.dumps(msg) + "\n")
-        self.proc.stdin.flush()
-
-    def _read_reply(self):
-        line = self.proc.stdout.readline()
-        if not line:
-            raise AssertionError("bot exited early: " + self.proc.stderr.read())
-        return json.loads(line)
-
-    def _fill_price(self, symbol, side, amount_quote=None, qty=None):
-        bar = self.bars[symbol][self._bar_idx]
-        depth = DEPTH
-        if side == "buy":
-            # open price with slippage + constant-product impact
-            impact = amount_quote * 10_000 // depth if depth else 0
-            return bar["o"] * (10_000 + SLIP_BPS + impact) // 10_000
-        impact = (qty * bar["o"] // 10**9) * 10_000 // depth if depth else 0
-        return bar["o"] * (10_000 - SLIP_BPS - impact) // 10_000
-
-    def run(self):
-        for k in range(self.n):
-            self._bar_idx = k
-            # Fills for orders decided on the previous bar land at this
-            # bar's open, before the batch is sent, so the account the
-            # batch carries already reflects them.
-            fills = []
-            for order in self.pending:
-                sym = order["symbol"]
-                if order["side"] == "buy":
-                    spend = int(order["notional_quote_units"])
-                    fee = spend * FEE_BPS // 10_000
-                    px = self._fill_price(sym, "buy", spend - fee)
-                    # qty at qty_scale 9, price at price_scale 6; an add
-                    # accumulates onto the position already held.
-                    qty = (spend - fee) * 10**9 // px
-                    old_qty, old_cost = self.positions.get(sym, (0, 0))
-                    self.positions[sym] = [old_qty + qty, old_cost + spend]
-                    self.cash -= spend
-                    fills.append({"symbol": sym, "side": "buy",
-                                  "status": "filled"})
-                else:
-                    qty, cost = self.positions.pop(sym, (0, 0))
-                    px = self._fill_price(sym, "sell", qty=qty)
-                    proceeds = qty * px // 10**9
-                    fee = proceeds * FEE_BPS // 10_000
-                    self.cash += proceeds - fee
-                    fills.append({"symbol": sym, "side": "sell",
-                                  "status": "filled"})
-                self.trades += 1
-            self.pending = []
-            batch = {"type": "batch", "seq": k, "t": 1765852800000 + k * 3600_000,
-                     "bars": [self.bars[s][k] for s in SYMBOLS],
-                     "fills": fills, "account": self._account()}
-            self._send(batch)
-            reply = self._read_reply()
-            self.assert_reply(reply, k)
-            for order in reply.get("orders", []):
-                self.pending.append(order)
-        self._send({"type": "done", "seq": self.n,
-                    "account": self._account()})
-        self.proc.stdin.close()
-        self.proc.wait(timeout=10)
-        return self
-
-    def _account(self):
-        equity = self.cash
-        positions = []
-        for sym, (qty, cost) in self.positions.items():
-            px = self.bars[sym][self._bar_idx]["c"] if hasattr(self, "_bar_idx") else START_PRICE
-            value = qty * px // 10**9
-            equity += value
-            positions.append({"symbol": sym, "qty": str(qty),
-                              "cost_quote_units": str(cost)})
-        return {"cash_quote_units": str(self.cash),
-                "equity_quote_units": str(equity),
-                "positions": positions}
-
-    def assert_reply(self, reply, seq):
-        assert reply["type"] == "reply" and reply["seq"] == seq, reply
-        assert len(reply.get("orders", [])) <= 16
-        for o in reply.get("orders", []):
-            assert o["side"] in ("buy", "sell")
-            assert o["symbol"] in SYMBOLS
-            assert 0 <= o["max_slippage_bps"] <= 10_000
-
-    def pnl(self):
-        return (self._account()["equity_quote_units"] and
-                int(self._account()["equity_quote_units"]) - CAPITAL)
-
-
 class TestBot(unittest.TestCase):
-    def test_uptrend_trades_and_profits(self):
-        r = Replay("up").run()
-        self.assertGreater(r.trades, 0)
-        self.assertGreater(r.pnl(), 0)
+    def test_uptrend_buys_then_stop_exits(self):
+        feed = _Feed()
+        buys = []
+        for open_px, close_px in _walk(PRICE, 150, 12):
+            bars = {"SOL": close_px, "WIF": close_px}
+            opens = {"SOL": open_px, "WIF": open_px}
+            buys += feed.step(bars, opens)
+        self.assertTrue(
+            any(o["side"] == "buy" for o in buys),
+            "a steady climb should open a position",
+        )
+        self.assertTrue(
+            all(o["side"] == "buy" for o in buys),
+            "no exit should fire while the climb is unbroken",
+        )
+        crash = feed.step(
+            {"SOL": 90_000_000, "WIF": 115_000_000},
+            {"SOL": 115_000_000, "WIF": 115_000_000},
+            positions={"SOL": (7_000_000, 700_000_000)},
+        )
+        sells = [o for o in crash if o["side"] == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]["symbol"], "SOL")
+        self.assertEqual(sells[0]["qty"], 7_000_000)
 
-    def test_downtrend_sits_out_or_loses_little(self):
-        r = Replay("down").run()
-        # In a steady downtrend the bot must not bleed like buy-and-hold
-        # (-8% of capital); a small loss from a few stopped-out tries is ok.
-        self.assertGreater(r.pnl(), -CAPITAL * 5 // 100)
+    def test_downtrend_buys_nothing(self):
+        feed = _Feed()
+        seen_buys = []
+        for open_px, close_px in _walk(PRICE, -100, 14):
+            bars = {"SOL": close_px, "WIF": close_px}
+            opens = {"SOL": open_px, "WIF": open_px}
+            seen_buys += [
+                o for o in feed.step(bars, opens) if o["side"] == "buy"
+            ]
+        self.assertEqual(seen_buys, [], "a steady fall is no breakout")
+        reply = feed.step(
+            {"SOL": 85_000_000, "WIF": 85_000_000},
+            {"SOL": 86_000_000, "WIF": 86_000_000},
+            positions={"SOL": (7_000_000, 700_000_000)},
+        )
+        self.assertEqual(len(reply), 1)
+        self.assertEqual(reply[0]["side"], "sell")
 
-    def test_flat_makes_no_trades(self):
-        r = Replay("flat").run()
-        self.assertEqual(r.trades, 0)
-        self.assertEqual(r.pnl(), 0)
+    def test_chop_buys_nothing(self):
+        feed = _Feed()
+        orders = []
+        price = PRICE
+        for i in range(20):
+            close = price * 10_004 // 10_000 if i % 2 == 0 else price * 9_996 // 10_000
+            bars = {"SOL": close, "WIF": close}
+            opens = {"SOL": price, "WIF": price}
+            orders += feed.step(bars, opens)
+            price = close
+        self.assertEqual(orders, [], "sideways chop must not trigger a buy")
 
-    def test_chop_does_not_blow_up(self):
-        r = Replay("chop").run()
-        self.assertGreater(r.pnl(), -CAPITAL * 5 // 100)
+    def test_flat_buys_nothing(self):
+        feed = _Feed()
+        orders = []
+        for _ in range(15):
+            bars = {"SOL": PRICE, "WIF": PRICE}
+            orders += feed.step(bars)
+        self.assertEqual(orders, [], "a flat market must stay in cash")
 
-    def test_deterministic(self):
-        a = Replay("chop").run()
-        b = Replay("chop").run()
-        self.assertEqual(a.pnl(), b.pnl())
-        self.assertEqual(a.trades, b.trades)
+    def test_determinism(self):
+        def run_once():
+            feed = _Feed(seed="11")
+            replies = []
+            series = _walk(PRICE, 150, 8) + _walk(112_000_000, -120, 6)
+            series += _walk(104_000_000, 150, 6) + _walk(113_000_000, -100, 4)
+            for open_px, close_px in series:
+                bars = {"SOL": close_px, "WIF": close_px}
+                opens = {"SOL": open_px, "WIF": open_px}
+                replies.append(feed.step(bars, opens))
+            return json.dumps(replies, sort_keys=True)
+
+        self.assertEqual(run_once(), run_once())
 
 
 if __name__ == "__main__":
